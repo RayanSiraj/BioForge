@@ -5,15 +5,18 @@
 // that an enzyme works or is safe. Every verdict carries that caveat.
 // ---------------------------------------------------------------------------
 
-import type { MutationScore } from "@/lib/esm2";
-
 export type VerdictTone = "favorable" | "tolerated" | "risky" | "inconclusive";
 
 export interface VerdictInput {
-  esmScore: number | null; // summed masked-marginal delta
-  mutations: MutationScore[];
+  esmScore: number | null; // summed masked-marginal delta; null = ESM unavailable
+  // Mutations vs. wild-type. `delta` is the per-mutation ESM score when known.
+  mutations: { position: number; from: string; to: string; delta?: number }[];
   meanPlddt: number | null; // variant ESMFold mean pLDDT (0–100)
   mutatedResiduePlddt: { position: number; plddt: number | null }[];
+}
+
+function plddtBand(p: number): string {
+  return p >= 90 ? "very high" : p >= 70 ? "confident" : p >= 50 ? "low" : "very low";
 }
 
 export interface Verdict {
@@ -32,7 +35,8 @@ const ALWAYS_CAVEATS = [
 export function buildVerdict(input: VerdictInput): Verdict {
   const { esmScore, mutations, meanPlddt, mutatedResiduePlddt } = input;
 
-  if (esmScore === null || mutations.length === 0) {
+  // No mutations at all — nothing to assess.
+  if (mutations.length === 0) {
     return {
       tone: "inconclusive",
       headline: "No mutations to assess",
@@ -41,11 +45,48 @@ export function buildVerdict(input: VerdictInput): Verdict {
     };
   }
 
+  const mutLabels = mutations.map((m) => `${m.from}${m.position}${m.to}`);
+
+  // ESM-2 likelihood is unavailable — fall back to a structure-only read so
+  // the verdict still reflects the real mutations (not a dead-pipeline blank).
+  if (esmScore === null) {
+    const signals: string[] = [
+      `${mutations.length} substitution${mutations.length > 1 ? "s" : ""} vs. wild-type: ${mutLabels.join(", ")}.`,
+    ];
+    let tone: VerdictTone = "tolerated";
+    if (meanPlddt != null) {
+      signals.push(
+        `ESMFold predicts the variant's structure with ${plddtBand(meanPlddt)} confidence (mean pLDDT ${meanPlddt}).`,
+      );
+      if (meanPlddt < 50) tone = "risky";
+    }
+    const lowLocal = mutatedResiduePlddt.filter(
+      (r) => r.plddt != null && r.plddt < 70,
+    );
+    if (lowLocal.length > 0) {
+      signals.push(
+        `${lowLocal.length} mutated residue${lowLocal.length > 1 ? "s sit" : " sits"} in a low-confidence region.`,
+      );
+    }
+    signals.push(
+      "ESM-2 sequence likelihood is unavailable — this verdict is structure-only, scoring pending.",
+    );
+    return {
+      tone,
+      headline:
+        tone === "risky"
+          ? "Low-confidence fold — treat with caution"
+          : "Fold predicted — ESM-2 score pending",
+      signals,
+      caveats: ALWAYS_CAVEATS,
+    };
+  }
+
   const signals: string[] = [];
 
   // ESM-2 likelihood signal.
-  const favored = mutations.filter((m) => m.delta > 0);
-  const stronglyDisfavored = mutations.filter((m) => m.delta < -3);
+  const favored = mutations.filter((m) => (m.delta ?? 0) > 0);
+  const stronglyDisfavored = mutations.filter((m) => (m.delta ?? 0) < -3);
   if (esmScore > 0) {
     signals.push(
       `ESM-2 favours these substitutions overall (summed score +${esmScore.toFixed(2)}).`,

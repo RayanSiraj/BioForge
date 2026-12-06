@@ -242,7 +242,9 @@ export function StructureWorkbench({
 
   const verdict: Verdict = buildVerdict({
     esmScore: esmMatches ? (esm.score ?? null) : null,
-    mutations: esmMatches ? (esm.mutations ?? []) : [],
+    // Use the real mutation diff so the verdict reflects the variant even when
+    // ESM-2 scoring is unavailable (ESM deltas are merged in when present).
+    mutations: esmMatches ? (esm.mutations ?? []) : mutations,
     meanPlddt: foldMatches ? (variantFold.meanPlddt ?? null) : null,
     mutatedResiduePlddt,
   });
@@ -253,7 +255,8 @@ export function StructureWorkbench({
   useEffect(() => {
     const foldResolved =
       variantFold.status === "ready" || variantFold.status === "error";
-    if (!esmMatches || !foldResolved) return;
+    // RMSD only needs the fold, not ESM — run it even while scoring is down.
+    if (!foldResolved) return;
     if (mutations.length === 0) {
       structuralStartedFor.current = working;
       setStructural({ status: "idle", forSequence: working });
