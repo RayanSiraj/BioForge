@@ -120,10 +120,21 @@ export function StructureViewer({
           backgroundColor: "white",
           tooltip: false, // we render our own richer tooltip below
         });
+        // If cleanup already ran while `ngl` was importing, the stage was
+        // created after teardown — dispose it now so its canvas isn't orphaned.
+        if (disposed) {
+          stage.dispose();
+          stage = null;
+          return;
+        }
 
         const blob = new Blob([pdb], { type: "text/plain" });
         const comp = await stage.loadFile(blob, { ext: "pdb" });
-        if (disposed) return;
+        if (disposed) {
+          stage.dispose();
+          stage = null;
+          return;
+        }
 
         comp.addRepresentation("cartoon", { colorScheme: schemeRegistered });
 
@@ -265,9 +276,12 @@ export function StructureViewer({
       stage?.dispose?.();
     };
     // showActiveSite is intentionally excluded — its changes are handled by the
-    // toggle effect below so the structure isn't reloaded on toggle.
+    // toggle effect below so the structure isn't reloaded on toggle. The
+    // highlight/activeSite arrays are depended on by *content* (joined strings),
+    // not identity, so a parent re-render that passes fresh-but-equal arrays
+    // does NOT tear down and rebuild the WebGL stage (which would orphan canvases).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pdb, highlight, activeSite]);
+  }, [pdb, highlight.join(","), activeSite.join(",")]);
 
   // Toggle the active-site overlay's visibility without reloading the structure.
   useEffect(() => {
