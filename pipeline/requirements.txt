@@ -1,0 +1,13 @@
+# Core (Tier-1 stages + metrics + plots) — all run free on a Colab GPU runtime.
+numpy>=1.24
+pandas>=2.0
+scipy>=1.10
+matplotlib>=3.7
+biopython>=1.81          # PDB parsing, residue numbering reconciliation
+fair-esm>=2.0.0          # ESM-1v masked-marginal scoring (runs locally, no HF API)
+torch>=2.0               # provided by Colab
+
+# Stage-2 structural validators (installed separately in their own cells):
+#   ProteinMPNN  -> git clone https://github.com/dauparas/ProteinMPNN
+#   PyRosetta    -> pip install pyrosettacolabsetup; install_pyrosetta()  (needs license)
+#   ESMFold      -> via fair-esm / huggingface (heavy; stretch goal)
