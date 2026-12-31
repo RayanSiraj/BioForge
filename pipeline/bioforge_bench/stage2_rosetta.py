@@ -180,13 +180,21 @@ def _relax_wt(pyrosetta, pdb_path: str, scorefxn, do_relax: bool):
         from pyrosetta.rosetta.protocols.relax import FastRelax
         fr = FastRelax(scorefxn, 1)
         fr.cartesian(True)
+        fr.constrain_relax_to_start_coords(True)   # stay near native
         fr.max_iter(200)
         fr.apply(pose)
     return pose
 
 
-def _optimise_shell(pyrosetta, pose, resno: int, scorefxn, radius: float):
-    """Cartesian-minimise + repack residues within `radius` of `resno`; return score."""
+def _optimise_shell(pyrosetta, pose, resno: int, sfxn_min, sfxn_score, radius: float):
+    """Constrained repack + cartesian-min of residues within `radius` of `resno`.
+
+    CRITICAL: atoms are coordinate-constrained to their starting positions during
+    minimisation (sfxn_min carries the coordinate_constraint weight), so the shell
+    cannot drift/collapse — without this, mutations to small residues over-relax
+    into spurious low energies. The returned energy uses sfxn_score (no constraint
+    term) so the ΔΔG reflects physical energy, not the restraint penalty.
+    """
     from pyrosetta.rosetta.core.select.residue_selector import (
         ResidueIndexSelector, NeighborhoodResidueSelector, NotResidueSelector,
     )
@@ -198,33 +206,42 @@ def _optimise_shell(pyrosetta, pose, resno: int, scorefxn, radius: float):
     from pyrosetta.rosetta.core.pack.task.operation import (
         RestrictToRepacking, OperateOnResidueSubset, PreventRepackingRLT,
     )
+    from pyrosetta.rosetta.protocols.constraint_generator import (
+        CoordinateConstraintGenerator, AddConstraints,
+    )
 
     focus = ResidueIndexSelector(str(resno))
     nbr = NeighborhoodResidueSelector(focus, radius, True)   # include focus
     subset = nbr.apply(pose)
+
+    # anchor every atom to its current position (prevents drift during min)
+    cg = CoordinateConstraintGenerator()
+    AddConstraints(cg).apply(pose)
 
     # repack only the shell
     tf = TaskFactory()
     tf.push_back(RestrictToRepacking())
     tf.push_back(OperateOnResidueSubset(PreventRepackingRLT(), NotResidueSelector(nbr)))
     task = tf.create_task_and_apply_taskoperations(pose)
-    PackRotamersMover(scorefxn, task).apply(pose)
+    PackRotamersMover(sfxn_min, task).apply(pose)
 
-    # cartesian-minimise the shell
+    # constrained cartesian-minimise the shell
     mm = MoveMap()
     for i in range(1, pose.total_residue() + 1):
         if subset[i]:
             mm.set_bb(i, True)
             mm.set_chi(i, True)
-    mn = MinMover(mm, scorefxn, "lbfgs_armijo_nonmonotone", 0.0001, True)
+    mn = MinMover(mm, sfxn_min, "lbfgs_armijo_nonmonotone", 0.0001, True)
     mn.cartesian(True)
     mn.max_iter(200)
     mn.apply(pose)
-    return float(scorefxn(pose))
+
+    pose.remove_constraints()
+    return float(sfxn_score(pose))
 
 
 def _ddg_one(pyrosetta, relaxed, resno: int, wt_aa: str, mut_aa: str,
-             scorefxn, iters: int, radius: float) -> float:
+             sfxn_min, sfxn_score, iters: int, radius: float) -> float:
     """cartesian ΔΔG in REU for one variant, from a relaxed WT pose."""
     from pyrosetta.rosetta.protocols.simple_moves import MutateResidue
 
@@ -232,11 +249,11 @@ def _ddg_one(pyrosetta, relaxed, resno: int, wt_aa: str, mut_aa: str,
     for _ in range(iters):
         # WT state: re-optimise the shell without changing identity.
         pw = relaxed.clone()
-        wt_scores.append(_optimise_shell(pyrosetta, pw, resno, scorefxn, radius))
+        wt_scores.append(_optimise_shell(pyrosetta, pw, resno, sfxn_min, sfxn_score, radius))
         # Mutant state: mutate, then re-optimise the same shell.
         pm = relaxed.clone()
         MutateResidue(resno, AA1TO3[mut_aa]).apply(pm)
-        mut_scores.append(_optimise_shell(pyrosetta, pm, resno, scorefxn, radius))
+        mut_scores.append(_optimise_shell(pyrosetta, pm, resno, sfxn_min, sfxn_score, radius))
     return sum(mut_scores) / iters - sum(wt_scores) / iters
 
 
@@ -270,22 +287,26 @@ def score_variants(
     checkpoint_path: Optional[str] = None,
     iters: int = 3,
     radius: float = 6.0,
-    prerelax: bool = False,
+    prerelax: bool = True,
     verbose: bool = True,
 ) -> List[Variant]:
     """Fill `rosetta_ddg` (kcal/mol) on each variant in place, resumable.
 
     Pass `checkpoint_path` to a CSV on Drive so progress survives a recycle; the
     function skips keys already present there. `variants` should normally be the
-    output of `stratified_subset(...)`. `prerelax=True` adds a one-time full
-    cartesian relax of each WT chain (slower, more faithful); off by default to
-    bound compute on free Colab — the per-site shell optimisation runs either way.
+    output of `stratified_subset(...)`. `prerelax=True` (default) does the one-time
+    constrained cartesian relax of each WT chain the protocol requires for valid
+    ΔΔG; set False only for a quick signal check, not for final numbers.
     """
     import tempfile
+    from pyrosetta.rosetta.core.scoring import ScoreType
 
     pyrosetta = _init_pyrosetta()
     from pyrosetta.rosetta.core.scoring import ScoreFunctionFactory
     scorefxn = ScoreFunctionFactory.create_score_function("ref2015_cart")
+    # minimisation score fn carries the coordinate-restraint term; scoring fn does not.
+    sfxn_min = ScoreFunctionFactory.create_score_function("ref2015_cart")
+    sfxn_min.set_weight(ScoreType.coordinate_constraint, 1.0)
 
     clean_dir = tempfile.mkdtemp(prefix="rose_clean_")
     done = _load_checkpoint(checkpoint_path)
@@ -312,7 +333,7 @@ def score_variants(
             print(f"[{pdb_id}/{chain}] preparing + loading WT ({len(pending)} variants)...")
         try:
             clean_pdb, use_chain = _prepare_chain_pdb(pdb_path, chain, clean_dir)
-            relaxed = _relax_wt(pyrosetta, clean_pdb, scorefxn, prerelax)
+            relaxed = _relax_wt(pyrosetta, clean_pdb, sfxn_min, prerelax)
             pdb_info = relaxed.pdb_info()
         except Exception as e:  # noqa: BLE001
             n_fail += len(pending)
@@ -331,7 +352,7 @@ def score_variants(
                         f"WT mismatch at pose {resno}: pose has {got}, expected {v.wt_aa}"
                     )
                 reu = _ddg_one(pyrosetta, relaxed, resno, v.wt_aa, v.mut_aa,
-                               scorefxn, iters, radius)
+                               sfxn_min, scorefxn, iters, radius)
                 v.rosetta_ddg = reu / REU_PER_KCAL
                 _append_checkpoint(checkpoint_path, v.key, reu)
                 n_done += 1
