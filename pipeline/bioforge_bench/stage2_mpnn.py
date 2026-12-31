@@ -150,7 +150,10 @@ def score_variants(
                 print(f"  MPNN output missing for {pdb_id}/{chain}: {e}")
             continue
 
-        lp = d["log_probs"]
+        # ProteinMPNN's --unconditional_probs_only saves the array as "log_p"
+        # (older/other builds used "log_probs"); accept either.
+        lp_key = "log_p" if "log_p" in d.files else "log_probs"
+        lp = d[lp_key]
         if lp.ndim == 3:
             lp = lp[0]
         S = d["S"]
