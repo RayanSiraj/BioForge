@@ -126,14 +126,55 @@ def stratified_subset(
 # --------------------------------------------------------------------------
 # PyRosetta scoring (Colab).
 # --------------------------------------------------------------------------
+STANDARD_AA3 = set(AA1TO3.values())
+
+
 def _init_pyrosetta():
     import pyrosetta
-    pyrosetta.init("-mute all -ex1 -ex2 -use_input_sc -flip_HNQ -no_optH false")
+    # -ignore_unrecognized_res / -ignore_zero_occupancy: survive messy raw PDBs
+    # instead of crashing the kernel on a ligand, water, or altloc.
+    pyrosetta.init(
+        "-mute all -ignore_unrecognized_res -ignore_zero_occupancy false "
+        "-ex1 -ex2 -use_input_sc"
+    )
     return pyrosetta
 
 
+def _prepare_chain_pdb(pdb_path: str, chain_id: str, out_dir: str) -> str:
+    """Write a clean, single-chain, standard-residue-only PDB (first model, altloc A/'').
+
+    S669's raw PDBs are multi-chain with ligands/waters and can be large; feeding
+    the whole thing to a cartesian relax risks OOM / segfault. We keep only the
+    target chain's 20-standard residues, preserving PDB residue numbers so
+    pdb2pose(chain, pos_pdb) still resolves.
+    """
+    from Bio.PDB import PDBParser, PDBIO, Select
+
+    structure = PDBParser(QUIET=True).get_structure("s", pdb_path)
+    model = next(iter(structure))
+    present = [c.id for c in model]
+    use_chain = chain_id if chain_id in present else present[0]
+
+    class _Keep(Select):
+        def accept_model(self, m):
+            return m.id == model.id
+        def accept_chain(self, c):
+            return c.id == use_chain
+        def accept_residue(self, r):
+            return r.id[0] == " " and r.resname in STANDARD_AA3
+        def accept_atom(self, a):
+            return (not a.is_disordered()) or a.get_altloc() in (" ", "", "A")
+
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, f"{os.path.basename(pdb_path)}.{use_chain}.clean.pdb")
+    io = PDBIO()
+    io.set_structure(structure)
+    io.save(out_path, _Keep())
+    return out_path, use_chain
+
+
 def _relax_wt(pyrosetta, pdb_path: str, scorefxn, do_relax: bool):
-    """Load the WT structure; optionally cartesian-relax it once (cached by caller)."""
+    """Load the (already single-chain-cleaned) structure; optionally cartesian-relax once."""
     pose = pyrosetta.pose_from_pdb(pdb_path)
     if do_relax:
         from pyrosetta.rosetta.protocols.relax import FastRelax
@@ -229,19 +270,24 @@ def score_variants(
     checkpoint_path: Optional[str] = None,
     iters: int = 3,
     radius: float = 6.0,
-    prerelax: bool = True,
+    prerelax: bool = False,
     verbose: bool = True,
 ) -> List[Variant]:
     """Fill `rosetta_ddg` (kcal/mol) on each variant in place, resumable.
 
     Pass `checkpoint_path` to a CSV on Drive so progress survives a recycle; the
     function skips keys already present there. `variants` should normally be the
-    output of `stratified_subset(...)`.
+    output of `stratified_subset(...)`. `prerelax=True` adds a one-time full
+    cartesian relax of each WT chain (slower, more faithful); off by default to
+    bound compute on free Colab — the per-site shell optimisation runs either way.
     """
+    import tempfile
+
     pyrosetta = _init_pyrosetta()
     from pyrosetta.rosetta.core.scoring import ScoreFunctionFactory
     scorefxn = ScoreFunctionFactory.create_score_function("ref2015_cart")
 
+    clean_dir = tempfile.mkdtemp(prefix="rose_clean_")
     done = _load_checkpoint(checkpoint_path)
     if verbose and done:
         print(f"resuming: {len(done)} variants already in checkpoint")
@@ -263,21 +309,22 @@ def score_variants(
 
         pdb_path = wt_pdb_path(pdb_root, members[0])
         if verbose:
-            print(f"[{pdb_id}/{chain}] relaxing WT ({len(pending)} variants)...")
+            print(f"[{pdb_id}/{chain}] preparing + loading WT ({len(pending)} variants)...")
         try:
-            relaxed = _relax_wt(pyrosetta, pdb_path, scorefxn, prerelax)
+            clean_pdb, use_chain = _prepare_chain_pdb(pdb_path, chain, clean_dir)
+            relaxed = _relax_wt(pyrosetta, clean_pdb, scorefxn, prerelax)
             pdb_info = relaxed.pdb_info()
         except Exception as e:  # noqa: BLE001
             n_fail += len(pending)
             if verbose:
-                print(f"  relax/load failed: {e}")
+                print(f"  prepare/relax/load failed: {e}")
             continue
 
         for v in pending:
             try:
-                resno = pdb_info.pdb2pose(chain, v.pos_pdb)
+                resno = pdb_info.pdb2pose(use_chain, v.pos_pdb)
                 if resno == 0:
-                    raise ValueError(f"pdb2pose({chain},{v.pos_pdb})=0 (not found)")
+                    raise ValueError(f"pdb2pose({use_chain},{v.pos_pdb})=0 (not found)")
                 got = relaxed.residue(resno).name1()
                 if got != v.wt_aa:
                     raise ValueError(
