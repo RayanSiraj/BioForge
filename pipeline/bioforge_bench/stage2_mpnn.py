@@ -91,7 +91,8 @@ def _run_unconditional(
     """Run ProteinMPNN unconditional-probs on one chain; load the resulting npz."""
     import numpy as np
 
-    run_py = os.path.join(mpnn_dir, "protein_mpnn_run.py")
+    # absolute: we run with cwd=mpnn_dir, so a relative path would double up.
+    run_py = os.path.abspath(os.path.join(mpnn_dir, "protein_mpnn_run.py"))
     cmd = [
         sys.executable, run_py,
         "--pdb_path", os.path.abspath(pdb_path),
