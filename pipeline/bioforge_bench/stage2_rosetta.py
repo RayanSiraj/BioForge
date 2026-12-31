@@ -209,14 +209,20 @@ def _optimise_shell(pyrosetta, pose, resno: int, sfxn_min, sfxn_score, radius: f
     from pyrosetta.rosetta.protocols.constraint_generator import (
         CoordinateConstraintGenerator, AddConstraints,
     )
+    from pyrosetta.rosetta.utility import (
+        vector1_std_shared_ptr_const_protocols_constraint_generator_ConstraintGenerator_t as _CGVec,
+    )
 
     focus = ResidueIndexSelector(str(resno))
     nbr = NeighborhoodResidueSelector(focus, radius, True)   # include focus
     subset = nbr.apply(pose)
 
-    # anchor every atom to its current position (prevents drift during min)
+    # anchor every atom to its current position (prevents drift during min).
+    # AddConstraints takes a vector1 of generators, not a bare generator.
     cg = CoordinateConstraintGenerator()
-    AddConstraints(cg).apply(pose)
+    _gens = _CGVec()
+    _gens.append(cg)
+    AddConstraints(_gens).apply(pose)
 
     # repack only the shell
     tf = TaskFactory()
