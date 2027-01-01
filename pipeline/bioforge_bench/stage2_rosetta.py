@@ -187,13 +187,19 @@ def _relax_wt(pyrosetta, pdb_path: str, scorefxn, do_relax: bool):
 
 
 def _optimise_shell(pyrosetta, pose, resno: int, sfxn_min, sfxn_score, radius: float):
-    """Constrained repack + cartesian-min of residues within `radius` of `resno`.
+    """Repack + cartesian-min of residues within `radius` of `resno`, with the
+    BACKBONE (Cα) coordinate-restrained to its starting positions.
 
-    CRITICAL: atoms are coordinate-constrained to their starting positions during
-    minimisation (sfxn_min carries the coordinate_constraint weight), so the shell
-    cannot drift/collapse — without this, mutations to small residues over-relax
-    into spurious low energies. The returned energy uses sfxn_score (no constraint
-    term) so the ΔΔG reflects physical energy, not the restraint penalty.
+    CRITICAL (and twice-corrected): the restraint must hold the *backbone* only.
+      * No restraint at all -> mutations to small residues over-relax the fold into
+        spurious low energies (the -20/-50 kcal/mol monsters).
+      * Restraining *every* atom -> side chains can't repack to reveal genuine
+        (de)stabilisation, so ddG collapses to rigid-clash energy and correlation
+        goes flat.
+    Cα-only restraint is the middle ground the cartesian_ddg protocol needs: the
+    fold can't drift/collapse, but side chains relax freely. The returned energy
+    uses sfxn_score (no constraint term) so ddG reflects physical energy, not the
+    restraint penalty.
     """
     from pyrosetta.rosetta.core.select.residue_selector import (
         ResidueIndexSelector, NeighborhoodResidueSelector, NotResidueSelector,
@@ -217,9 +223,12 @@ def _optimise_shell(pyrosetta, pose, resno: int, sfxn_min, sfxn_score, radius: f
     nbr = NeighborhoodResidueSelector(focus, radius, True)   # include focus
     subset = nbr.apply(pose)
 
-    # anchor every atom to its current position (prevents drift during min).
+    # anchor the BACKBONE (Cα) to its current position: stops the fold drifting
+    # during cartesian min (no over-relaxation) while leaving side chains free to
+    # repack/relax (so real ddG signal survives). set_ca_only(True) is the switch.
     # AddConstraints takes a vector1 of generators, not a bare generator.
     cg = CoordinateConstraintGenerator()
+    cg.set_ca_only(True)
     _gens = _CGVec()
     _gens.append(cg)
     AddConstraints(_gens).apply(pose)
